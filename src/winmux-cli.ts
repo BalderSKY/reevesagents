@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import {
   WINMUX_VERSION,
+  attachResizeListener,
   isStreamingCommand,
   resolveHome,
   winmuxStatePath,
@@ -100,11 +101,10 @@ function readLine(socket: Socket, onLine: (_frame: string) => void): void {
 async function runStreaming(socket: Socket): Promise<void> {
   const stdin = process.stdin
   const stdout = process.stdout
+  const detachResize = attachResizeListener(socket, stdout)
   const restore = () => {
+    detachResize()
     try { stdin.setRawMode(false) } catch { /* not a TTY */ }
-  }
-  if (stdout.isTTY) {
-    socket.write(JSON.stringify({ t: 'r', cols: stdout.columns ?? 80, rows: stdout.rows ?? 24 }) + '\n')
   }
   readLine(socket, line => {
     if (!line) {

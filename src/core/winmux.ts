@@ -350,3 +350,33 @@ export function paneCommandName(shellCommand: string | null): string {
   const norm = token.replace(/\\/g, '/')
   return norm.slice(norm.lastIndexOf('/') + 1).replace(/\.exe$/i, '') || 'cmd'
 }
+
+export interface WinmuxResizeSocket {
+  destroyed?: boolean
+  write(chunk: string): unknown
+}
+
+export interface WinmuxResizeStdout {
+  isTTY?: boolean
+  columns?: number
+  rows?: number
+  on(event: 'resize', listener: () => void): unknown
+  off(event: 'resize', listener: () => void): unknown
+}
+
+// Sends an initial resize frame and forwards subsequent stdout `resize` events
+// while attached to a TTY; returns a cleanup callback to detach the listener.
+export function attachResizeListener(socket: WinmuxResizeSocket, stdout: WinmuxResizeStdout): () => void {
+  if (!stdout.isTTY) return () => {}
+  const sendResize = () => {
+    if (socket.destroyed) return
+    try {
+      socket.write(JSON.stringify({ t: 'r', cols: stdout.columns ?? 80, rows: stdout.rows ?? 24 }) + '\n')
+    } catch { /* socket gone */ }
+  }
+  sendResize()
+  stdout.on('resize', sendResize)
+  return () => {
+    stdout.off('resize', sendResize)
+  }
+}
