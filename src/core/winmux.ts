@@ -353,15 +353,15 @@ export function paneCommandName(shellCommand: string | null): string {
 
 export interface WinmuxResizeSocket {
   destroyed?: boolean
-  write(chunk: string): unknown
+  write(_chunk: string): unknown
 }
 
 export interface WinmuxResizeStdout {
   isTTY?: boolean
   columns?: number
   rows?: number
-  on(event: 'resize', listener: () => void): unknown
-  off(event: 'resize', listener: () => void): unknown
+  on(_event: 'resize', _listener: () => void): unknown
+  off(_event: 'resize', _listener: () => void): unknown
 }
 
 // Sends an initial resize frame and forwards subsequent stdout `resize` events
