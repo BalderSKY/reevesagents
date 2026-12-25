@@ -86,7 +86,8 @@ own CLI only if you explicitly want that worker to spawn more agents.
   this does not submit a model prompt.
 - `list_tools`: list the supported tools (Perplexity CLI, Google Colab CLI, Hugging Face
   CLI, Ollama) with purpose, example command, and install and sign-in state.
-- `spawn`: start an agent, either in a new run or an existing run. The result leaves out the task text and the inbox.
+- `spawn`: start an agent, either in a new run or an existing run. The result always has a top-level
+  `agent_id` and `run_id` for the new agent, and leaves out the task text and the inbox.
   Oh My Hermes (`omh`) is an interactive terminal front end, so two fields work differently for it:
   - `task`: a non-empty task is not pasted on startup. It is stored on the agent record with
     `task_status: "queued"` and a note that it needs manual delivery; ReevesAgents schedules no

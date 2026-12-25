@@ -30,6 +30,7 @@ import {
   stopRun,
 } from '../core/pty-runtime.js'
 import { listAgents, listRuns, reconcileOnStart, readRun } from '../core/registry.js'
+import type { PtyAgentRecord } from '../core/types-win.js'
 import { detectAvailable } from '../core/availability.js'
 import { runDoctor } from '../core/doctor.js'
 import { attach, attachAll, detach, hostStatus } from './installer.js'
@@ -125,6 +126,12 @@ async function loadProviderCatalog() {
   return buildProviderCatalog(available)
 }
 
+// Every spawn answers with top-level agent_id and run_id, the names the other tools
+// take. A later spawn adds agent_id to the agent record, which already has run_id.
+function spawnedAgent(agent: PtyAgentRecord): ToolResult {
+  return ok({ agent_id: agent.id, ...agent })
+}
+
 function spawnHandler(a: Record<string, unknown>): ToolResult {
   const provider = parseProvider(a.provider)
   const config = {
@@ -141,14 +148,14 @@ function spawnHandler(a: Record<string, unknown>): ToolResult {
   if (typeof a.run_id === 'string' && a.run_id.trim()) {
     const live = listAgents(a.run_id).filter(agent => !agent.ended_at).length
     if (live >= MAX_AGENTS) return fail(`run ${a.run_id} is at the agent cap (${MAX_AGENTS})`)
-    return ok(spawnWorker({ ...config, run_id: a.run_id }))
+    return spawnedAgent(spawnWorker({ ...config, run_id: a.run_id }))
   }
   // No run_id but this session already owns a live run: add the agent to it. If the
   // owned run was ended by a stop/kill, drop it and start a fresh run instead.
   if (sessionRunId && sessionRunIsLive(sessionRunId)) {
     const live = listAgents(sessionRunId).filter(agent => !agent.ended_at).length
     if (live >= MAX_AGENTS) return fail(`run ${sessionRunId} is at the agent cap (${MAX_AGENTS})`)
-    return ok(spawnWorker({ ...config, run_id: sessionRunId }))
+    return spawnedAgent(spawnWorker({ ...config, run_id: sessionRunId }))
   }
   sessionRunId = null
   const runName = typeof a.name === 'string' && a.name.trim() ? a.name : (config.nickname ?? provider)
@@ -158,7 +165,7 @@ function spawnHandler(a: Record<string, unknown>): ToolResult {
     root: config,
   })
   sessionRunId = result.run.id
-  return ok({ run: result.run, agents: result.agents })
+  return ok({ agent_id: result.run.root_agent_id, run_id: result.run.id, run: result.run, agents: result.agents })
 }
 
 interface ToolDef {
@@ -329,7 +336,7 @@ const TOOL_BY_NAME = new Map(TOOLS.map(tool => [tool.name, tool]))
 
 // Dispatch a tool call to its handler. Any error a handler throws (a bad argument, an
 // agent this session does not own) is caught here and returned as a structured fail().
-async function handleAgentMcpTool(name: string, a: Record<string, unknown>): Promise<ToolResult> {
+export async function handleAgentMcpTool(name: string, a: Record<string, unknown>): Promise<ToolResult> {
   const tool = TOOL_BY_NAME.get(name)
   if (!tool) return fail(`Unknown tool: ${name}`)
   try {
