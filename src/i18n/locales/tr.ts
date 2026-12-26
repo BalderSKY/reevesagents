@@ -49,6 +49,7 @@ export const tr = {
     'common.live': 'canlı',
     'common.notInstalled': 'kurulu değil',
     'common.offline': 'çevrimdışı',
+    'common.pageOf': 'sayfa {{page}} / {{total}}',
     'common.provider': 'Sağlayıcı',
     'common.providers': 'Sağlayıcılar',
     'common.ready': 'Hazır',
