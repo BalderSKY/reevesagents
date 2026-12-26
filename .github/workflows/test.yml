@@ -44,7 +44,7 @@ jobs:
       # CI. Run its full gate too so a broken win build is caught before release.
       - run: pnpm --filter reevesagents-win verify
 
-  # The daemon tests drive a real Windows console and skip on Linux. They need the built CLI.
+  # The console tests drive a real Windows console, so they skip on Linux. They need the built CLI.
   windows:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -61,6 +61,10 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+
+      - run: pnpm build
+
+      - run: pnpm vitest run test/winmux.test.ts test/winmux-e2e.test.ts
 
       - run: pnpm --filter reevesagents-win build
 
