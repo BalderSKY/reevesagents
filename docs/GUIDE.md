@@ -308,20 +308,23 @@ Every run that starts, every approval that waits for you, every flow that escala
 closes or blocks is written to `~/.reeves/notifications.jsonl` (append-only, `0600`, rotated at 2000 events or
 2 MiB and trimmed to the newest 1500 / 1.5 MiB). Read it without a browser:
 
-- `reevesagents notifications list [--run <id>] [--unread] [--limit N] [--before <seq>] [--json]` — newest first; `*` marks unread; `--before` pages to older events (exclusive seq).
-- `reevesagents notifications read [--seq N]` — move the watermark (monotonic; it never goes back).
+- `reevesagents notifications list [--run <id>] [--unread] [--kind <kind>] [--severity <level>] [--limit N] [--before <seq>] [--json]`
+  lists events newest first. An asterisk marks unread events. `--before` pages to older events, excluding the given
+  sequence number. Repeat `--kind` or `--severity` to match multiple values. Severity can be `info`, `warn`, or `error`.
+- `reevesagents notifications read [--seq N] [--json]` marks events read through `N` (defaulting to all current events).
+  The watermark only moves forward. With `--json`, the result includes `read_seq`, `changed`, and the notification `summary`.
 
 `kind` says what happened (`run.created`, `run.stopped`, `run.archived`, `agent.needs_human`, `agent.failed`,
-`agent.finished`, `probe.failed`, `flow.escalated`, `flow.review_timeout`, `plan.item_done`, `plan.item_blocked`,
-`plan.item_needs_brief`, `external`) and `severity` says whether it needs you now: `error` — something failed, `warn` — a human is
-required, `info` — progress. The two flow kinds and the three plan kinds are product-only: the ingest route refuses
-them, and it always stores an ingested event as `source: external`, so a supervisor cannot fake "a human is
-required".
+`agent.finished`, `probe.failed`, `flow.escalated`, `flow.review_timeout`, `flow.usage_hold`, `plan.item_done`,
+`plan.item_blocked`, `plan.item_needs_brief`, `plan.item_marked`, `external`) and `severity` says whether it needs you now:
+`error`: something failed, `warn`: a human is required, `info`: progress. The three flow kinds and four plan kinds are
+product-only: the ingest route refuses them, and it always stores an ingested event as `source: external`, so a
+supervisor cannot fake "a human is required".
 
 Read the journal from the CLI above, from `GET /api/notifications` or `GET /api/state` (which
 carries `{latest_seq, unread, latest_ts}`), or select **Logs** in the Web UI. The dialog lets you
-filter by run, show unread entries only, or mark all entries read. When an agent card has unread
-news, `agent_pulse_ms` controls how long it pulses from the notification's timestamp.
+filter by run, kind and severity, show unread entries only, or mark all entries read. When an agent card has unread news,
+`agent_pulse_ms` controls how long it pulses from the notification's timestamp.
 Set it to `0` to turn off the pulse.
 
 ### When the flow escalates
