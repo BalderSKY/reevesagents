@@ -1,6 +1,7 @@
 // Agent I/O commands: peek, kill, send, key, interrupt, delete, agents.
 
 import type { Command } from 'commander'
+import { sweepAttentionThrottled } from '../../core/attention.js'
 import { loadConfig } from '../../core/config.js'
 import { compactText } from '../../core/compact-text.js'
 import {
@@ -9,7 +10,7 @@ import {
 } from '../../core/runtime.js'
 import { listAgents, deleteAgent } from '../../core/runs.js'
 import { normalizeProvider } from '../../core/providers.js'
-import type { Provider, TaskStatus } from '../../core/types.js'
+import type { AttentionReason, Provider, TaskStatus } from '../../core/types.js'
 import { providerDisplayName } from '../../utils/display.js'
 import { parseIntegerOption, resolveAgent, resolveRun, requireDestructiveConfirmation } from './helpers.js'
 
@@ -52,11 +53,13 @@ export function registerWait(program: Command): void {
     .command('wait <agent-id>')
     .description('block until one agent is idle, then show its recent output')
     .option('-t, --timeout <seconds>', 'give up after this many seconds', String(WAIT_DEFAULT_TIMEOUT_SECONDS))
-    .option('-n, --lines <n>', 'number of lines to show', '20')
+    .option('-n, --lines <n>', 'number of lines to show (defaults to the peek_lines setting)')
     .option('--json', 'output JSON with agent_id, state and lines array')
     .action((id: string, opts: { timeout?: string, lines?: string, json?: boolean }) => {
       const timeoutSeconds = parseIntegerOption(opts.timeout, '--timeout', 0)
-      const lines = parseIntegerOption(opts.lines, '--lines', 1)
+      const lines = opts.lines === undefined
+        ? loadConfig().global.peek_lines
+        : parseIntegerOption(opts.lines, '--lines', 1)
 
       // An id that names no agent is the "gone" case, not a crash: the caller still gets the exit code and, under
       // --json, the same object it would get for a pane that disappeared mid-wait. An ambiguous id is a usage error.
@@ -77,10 +80,16 @@ export function registerWait(program: Command): void {
         ? { state: 'gone', reason: missing, output: '' }
         : waitForAgentIdle(agentId, { timeoutSeconds, lines })
       if (opts.json) {
+        // Non-idle results carry the same explanation that text mode writes to stderr, so a script reading the
+        // JSON can report why the wait failed (issue #592). Idle output keeps its shape.
+        const failure = result.state === 'idle'
+          ? {}
+          : { reason: result.reason ?? `timed out after ${timeoutSeconds}s waiting for ${agentId} to go idle` }
         console.log(JSON.stringify({
           agent_id: agentId,
           state: result.state,
           lines: result.output ? result.output.split('\n') : [],
+          ...failure,
         }, null, 2))
       } else if (result.state === 'idle' && result.output) {
         console.log(result.output)
@@ -118,10 +127,15 @@ export function registerSend(program: Command): void {
   program
     .command('send <agent-id> <text...>')
     .description('paste text into an agent')
-    .action((id, textParts: string[]) => {
+    .option('--json', 'output JSON with agent_id and nickname')
+    .action((id, textParts: string[], opts: { json?: boolean }) => {
       try {
         const agent = resolveAgent(id)
         sendText(agent.id, textParts.join(' '))
+        if (opts.json) {
+          console.log(JSON.stringify({ agent_id: agent.id, nickname: agent.nickname }, null, 2))
+          return
+        }
         console.log(`sent to ${agent.id.slice(0, 8)}  ${agent.nickname}`)
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err))
@@ -134,13 +148,18 @@ export function registerKey(program: Command): void {
   program
     .command('key <agent-id> <key>')
     .description(`send a single keypress to an agent (${ALLOWED_KEYS.join(', ')})`)
-    .action((id, key: string) => {
+    .option('--json', 'output JSON with agent_id, nickname and key')
+    .action((id, key: string, opts: { json?: boolean }) => {
       try {
         const agent = resolveAgent(id)
         if (!ALLOWED_KEYS.includes(key as AllowedKey)) {
           throw new Error(`unsupported key: ${key} (allowed: ${ALLOWED_KEYS.join(', ')})`)
         }
         sendKey(agent.id, key as AllowedKey)
+        if (opts.json) {
+          console.log(JSON.stringify({ agent_id: agent.id, nickname: agent.nickname, key }, null, 2))
+          return
+        }
         console.log(`sent ${key} to ${agent.id.slice(0, 8)}  ${agent.nickname}`)
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err))
@@ -153,10 +172,15 @@ export function registerInterrupt(program: Command): void {
   program
     .command('interrupt <agent-id>')
     .description('send an interrupt (ctrl-c) to an agent')
-    .action((id) => {
+    .option('--json', 'output JSON with agent_id and nickname')
+    .action((id, opts: { json?: boolean }) => {
       try {
         const agent = resolveAgent(id)
         interrupt(agent.id)
+        if (opts.json) {
+          console.log(JSON.stringify({ agent_id: agent.id, nickname: agent.nickname }, null, 2))
+          return
+        }
         console.log(`interrupted ${agent.id.slice(0, 8)}  ${agent.nickname}`)
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err))
@@ -170,11 +194,16 @@ export function registerDelete(program: Command): void {
     .command('delete <agent-id>')
     .description('delete an ended agent')
     .option('-y, --yes', 'confirm delete')
+    .option('--json', 'output JSON')
     .action((id, opts) => {
       try {
         requireDestructiveConfirmation(opts, 'delete agent')
         const agent = resolveAgent(id)
         const deleted = deleteAgent(agent.id)
+        if (opts.json) {
+          console.log(JSON.stringify(deleted, null, 2))
+          return
+        }
         console.log(`deleted ${deleted.id.slice(0, 8)}  ${deleted.nickname}`)
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err))
@@ -184,6 +213,12 @@ export function registerDelete(program: Command): void {
 }
 
 const TASK_STATUSES: readonly TaskStatus[] = ['queued', 'working', 'done', 'failed', 'blocked']
+
+const ATTENTION_LABELS: Record<AttentionReason, string> = {
+  approval: 'needs approval',
+  input: 'needs answer',
+  question: 'has question',
+}
 
 function parseTaskStatus(value: string): TaskStatus {
   const status = value.trim().toLowerCase()
@@ -213,6 +248,9 @@ export function registerAgents(program: Command): void {
         const status = opts.status === undefined ? undefined : parseTaskStatus(opts.status)
         const provider = opts.provider === undefined ? undefined : parseProviderOption(opts.provider)
         const run = runId ? resolveRun(runId) : undefined
+        // A shell-only setup has no TUI tick or Web UI server, so without this call the stored
+        // attention would never be detected or cleared. MCP `list` does the same.
+        sweepAttentionThrottled()
         const agents = listAgents(run?.id)
           .filter(agent => (status === undefined || agent.task_status === status)
             && (provider === undefined || agent.provider === provider))
@@ -228,7 +266,8 @@ export function registerAgents(program: Command): void {
           const note = agent.task_note.trim()
           const effort = agent.effort && agent.effort !== 'default' ? `  effort ${agent.effort}` : ''
           const authMode = agent.auth_mode === 'api-key' ? '  api-key' : ''
-          console.log(`${agent.id.slice(0, 8)}  ${agent.run_id.slice(0, 8)}  ${agent.role.padEnd(6)}  ${agent.task_status.padEnd(7)}  ${providerDisplayName(agent.provider).padEnd(14)}  ${(agent.model || 'default').padEnd(16)}  ${agent.nickname}${effort}${authMode}${note ? `  ${note}` : ''}`)
+          const attention = agent.attention ? `  ${ATTENTION_LABELS[agent.attention.reason]}` : ''
+          console.log(`${agent.id.slice(0, 8)}  ${agent.run_id.slice(0, 8)}  ${agent.role.padEnd(6)}  ${agent.task_status.padEnd(7)}  ${providerDisplayName(agent.provider).padEnd(14)}  ${(agent.model || 'default').padEnd(16)}  ${agent.nickname}${effort}${authMode}${attention}${note ? `  ${note}` : ''}`)
         }
       } catch (err) {
         console.error(err instanceof Error ? err.message : String(err))

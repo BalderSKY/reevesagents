@@ -8,8 +8,10 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { stripVTControlCharacters } from 'node:util'
 import { join, dirname } from 'node:path'
 import { PROVIDER_REGISTRY } from '../../core/provider-registry.js'
+import { normalizeProvider } from '../../core/providers.js'
 import type { Provider } from '../../core/types.js'
 import type { ToolSet } from './server.js'
 
@@ -28,9 +30,12 @@ const VERIFY_TIMEOUT_MS = 20_000
 // by editing its global config JSON directly instead of shelling out to the CLI.
 function opencodeConfigPath(): string {
   // REEVES_HOME overrides the real home for tests/sandboxes, matching the skills
-  // installer; unset in normal use so it resolves to ~/.config/opencode.
+  // installer; unset in normal use so it resolves to $XDG_CONFIG_HOME/opencode when
+  // that is set (as OpenCode does), else ~/.config/opencode.
   const base = process.env.REEVES_HOME || homedir()
-  const dir = join(base, '.config', 'opencode')
+  const dir = !process.env.REEVES_HOME && process.env.XDG_CONFIG_HOME
+    ? join(process.env.XDG_CONFIG_HOME, 'opencode')
+    : join(base, '.config', 'opencode')
   const jsonc = join(dir, 'opencode.jsonc')
   const json = join(dir, 'opencode.json')
   if (existsSync(json)) return json
@@ -38,14 +43,19 @@ function opencodeConfigPath(): string {
   return json
 }
 
-// Read OpenCode's config as an object. Returns {} when the file is missing.
+// Read a host's JSON config as an object. Returns {} when the file is missing.
 // Throws (caught by callers) when the file exists but is not strict JSON, e.g. it
 // carries JSONC comments; we refuse to rewrite what we cannot parse safely.
-function readOpencodeConfig(path: string): Record<string, unknown> {
+function readJsonConfig(path: string): Record<string, unknown> {
   if (!existsSync(path)) return {}
   const raw = readFileSync(path, 'utf-8').trim()
   if (!raw) return {}
-  return JSON.parse(raw) as Record<string, unknown>
+  try {
+    return JSON.parse(raw) as Record<string, unknown>
+  } catch {
+    // Parser messages can quote secrets from the config.
+    throw new Error(`${path} is not valid JSON`)
+  }
 }
 
 function opencodeMcpEntry(cmd: LaunchCmd): Record<string, unknown> {
@@ -54,7 +64,7 @@ function opencodeMcpEntry(cmd: LaunchCmd): Record<string, unknown> {
 
 function opencodeAttached(): boolean {
   try {
-    const cfg = readOpencodeConfig(opencodeConfigPath())
+    const cfg = readJsonConfig(opencodeConfigPath())
     const mcp = cfg.mcp as Record<string, unknown> | undefined
     if (!mcp || typeof mcp !== 'object' || !(SERVER_NAME in mcp)) return false
     // OpenCode does not load an entry with `enabled: false`, so it is not attached.
@@ -67,7 +77,7 @@ function opencodeAttached(): boolean {
 
 function opencodeAttach(cmd: LaunchCmd): void {
   const path = opencodeConfigPath()
-  const cfg = readOpencodeConfig(path)
+  const cfg = readJsonConfig(path)
   if (!cfg.$schema) cfg.$schema = 'https://opencode.ai/config.json'
   const mcp = (typeof cfg.mcp === 'object' && cfg.mcp !== null ? cfg.mcp : {}) as Record<string, unknown>
   mcp[SERVER_NAME] = opencodeMcpEntry(cmd)
@@ -79,7 +89,7 @@ function opencodeAttach(cmd: LaunchCmd): void {
 function opencodeDetach(): void {
   const path = opencodeConfigPath()
   if (!existsSync(path)) return
-  const cfg = readOpencodeConfig(path)
+  const cfg = readJsonConfig(path)
   const mcp = cfg.mcp as Record<string, unknown> | undefined
   if (mcp && SERVER_NAME in mcp) {
     delete mcp[SERVER_NAME]
@@ -131,18 +141,17 @@ function kimiCodePluginAttached(): boolean {
   }
 }
 
-function kimiCodeMcpConfig(): Record<string, unknown> {
-  try {
-    const raw = readFileSync(join(kimiCodeHome(), 'mcp.json'), 'utf-8').trim()
-    return raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
-  } catch {
-    return {}
-  }
+function kimiCodeMcpPath(): string {
+  return join(kimiCodeHome(), 'mcp.json')
 }
 
 function kimiCodeMcpAttached(): boolean {
-  const servers = kimiCodeMcpConfig().mcpServers as Record<string, unknown> | undefined
-  return !!servers && typeof servers === 'object' && SERVER_NAME in servers
+  try {
+    const servers = readJsonConfig(kimiCodeMcpPath()).mcpServers as Record<string, unknown> | undefined
+    return !!servers && typeof servers === 'object' && SERVER_NAME in servers
+  } catch {
+    return false
+  }
 }
 
 const KIMI_CODE_FILE_OPS: HostFileOps = {
@@ -151,8 +160,8 @@ const KIMI_CODE_FILE_OPS: HostFileOps = {
     // The reevesagents plugin already provides the server; do not also add it to
     // mcp.json or Kimi Code would load two servers named reevesagents.
     if (kimiCodePluginAttached()) return
-    const path = join(kimiCodeHome(), 'mcp.json')
-    const cfg = kimiCodeMcpConfig()
+    const path = kimiCodeMcpPath()
+    const cfg = readJsonConfig(path)
     const servers = (typeof cfg.mcpServers === 'object' && cfg.mcpServers !== null ? cfg.mcpServers : {}) as Record<string, unknown>
     servers[SERVER_NAME] = { command: cmd.command, args: cmd.args }
     cfg.mcpServers = servers
@@ -160,9 +169,9 @@ const KIMI_CODE_FILE_OPS: HostFileOps = {
     writeFileSync(path, `${JSON.stringify(cfg, null, 2)}\n`, 'utf-8')
   },
   detach: () => {
-    const path = join(kimiCodeHome(), 'mcp.json')
+    const path = kimiCodeMcpPath()
     if (!existsSync(path)) return
-    const cfg = kimiCodeMcpConfig()
+    const cfg = readJsonConfig(path)
     const servers = cfg.mcpServers as Record<string, unknown> | undefined
     if (servers && SERVER_NAME in servers) {
       delete servers[SERVER_NAME]
@@ -353,7 +362,7 @@ function isAttached(host: HostCli): boolean {
     })
     // Match the reevesagents name as a whole token, so a differently-named
     // sibling (e.g. reevesagents-foo) is never miscounted as attached.
-    return /reevesagents(?![-\w])/i.test(out)
+    return /(?:^|[^-\w])reevesagents(?![-\w])/i.test(stripVTControlCharacters(out))
   } catch {
     return false
   }
@@ -377,9 +386,11 @@ function cliError(err: unknown): string {
   return text || (err instanceof Error ? err.message : String(err))
 }
 
+// Takes a host key or any provider alias ("claude", "claude-code"), as spawn does.
 function findHost(key: string): HostCli {
-  const host = HOSTS.find(item => item.provider === key)
-  if (!host) throw new Error(`Unknown CLI: ${key}`)
+  const provider = normalizeProvider(key)
+  const host = HOSTS.find(item => item.provider === provider)
+  if (!host) throw new Error(`Unknown CLI: ${key} (expected one of ${HOSTS.map(item => item.provider).join(', ')})`)
   return host
 }
 
@@ -401,8 +412,9 @@ export function hostStatus(): HostStatus[] {
 }
 
 // Attach the reevesagents MCP server to one CLI by calling that CLI's own mcp add.
-export function attach(key: string, force = false, tools: ToolSet = 'full'): AttachResult {
-  const host = findHost(key)
+export function attach(cli: string, force = false, tools: ToolSet = 'full'): AttachResult {
+  const host = findHost(cli)
+  const key = host.provider
   const label = hostLabel(host)
   if (!host.add && !host.file) {
     return {
@@ -446,8 +458,9 @@ export function attach(key: string, force = false, tools: ToolSet = 'full'): Att
 }
 
 // Detach the reevesagents MCP server from one CLI by calling that CLI's mcp remove.
-export function detach(key: string): AttachResult {
-  const host = findHost(key)
+export function detach(cli: string): AttachResult {
+  const host = findHost(cli)
+  const key = host.provider
   const label = hostLabel(host)
   if (!host.remove && !host.file) {
     return { key, label, ok: false, message: `${label} must be removed manually` }

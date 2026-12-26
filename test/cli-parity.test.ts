@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { AgentRecord, RunRecord } from '../src/core/types.js'
@@ -203,6 +203,41 @@ function wireTmuxWithMissing(missingBins: string[]): void {
 }
 
 describe('cli parity', () => {
+  it.each([
+    ['add', false], ['add', true], ['spawn', false], ['spawn', true],
+  ] as const)('rolls back a failed %s batch (json=%s) without partial output', async (command, json) => {
+    wireTmux()
+    const original = execFileSync.getMockImplementation()!
+    const windows = new Set(['@0', '@1'])
+    let launches = 0
+    execFileSync.mockImplementation((file: string, args: string[]) => {
+      const normalized = tmuxCallArgs([file, args])
+      const cmd = tmuxCmdName([file, args])
+      if (cmd === 'new-window') {
+        if (++launches === 2) throw new Error('second launch failed')
+        windows.add('@2')
+        return '@2 %2'
+      }
+      if (cmd === 'list-windows') return [...windows].join('\n')
+      if (cmd === 'kill-window') {
+        windows.delete(normalized[normalized.indexOf('-t') + 1]!)
+        return ''
+      }
+      return original(file, args)
+    })
+    const { writeRun, writeAgent, listAgents, readRun } = await import('../src/core/runs.js')
+    writeRun(makeRun('rr', { working_dir: tmpDir }))
+    writeAgent(makeAgent('rr-root', 'rr', { role: 'root', working_dir: tmpDir }))
+    const beforeRun = readRun('rr')
+    const beforeAgents = listAgents('rr')
+    await expect(runCli([command, 'cc:first', 'cc:second', '--run', 'rr', ...(json ? ['--json'] : [])])).rejects.toMatchObject({
+      message: 'process.exit(1)', cliErr: 'second launch failed', cliOut: '',
+    })
+    expect(windows).toEqual(new Set(['@0', '@1']))
+    expect(readRun('rr')).toEqual(beforeRun)
+    expect(listAgents('rr')).toEqual(beforeAgents)
+  })
+
   describe('spawn options', () => {
     it('describes the provider checks in spawn help', async () => {
       const program = await loadCli()
@@ -399,6 +434,40 @@ describe('cli parity', () => {
       const sent = execFileSync.mock.calls.find(c => tmuxCmdName(c) === 'send-keys')
       expect(sent && tmuxCallArgs(sent)).toEqual(['send-keys', '-t', '%1', 'C-c'])
     })
+
+    it('send --json prints resolved agent_id and nickname without echoing submitted text', async () => {
+      wireTmux()
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      writeRun(makeRun('sj-run'))
+      writeAgent(makeAgent('sj-agent-full-id-1234', 'sj-run', { nickname: 'scout' }))
+
+      const { out } = await runCli(['send', 'sj-agent', 'super-secret-payload', '--json'])
+      const parsed = JSON.parse(out) as Record<string, unknown>
+      expect(parsed).toEqual({ agent_id: 'sj-agent-full-id-1234', nickname: 'scout' })
+      expect(out).not.toContain('super-secret-payload')
+    })
+
+    it('key --json prints resolved agent_id, nickname, and accepted key', async () => {
+      wireTmux()
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      writeRun(makeRun('kj-run'))
+      writeAgent(makeAgent('kj-agent-full-id-5678', 'kj-run', { nickname: 'pilot' }))
+
+      const { out } = await runCli(['key', 'kj-agent', 'enter', '--json'])
+      const parsed = JSON.parse(out) as Record<string, unknown>
+      expect(parsed).toEqual({ agent_id: 'kj-agent-full-id-5678', nickname: 'pilot', key: 'enter' })
+    })
+
+    it('interrupt --json prints resolved agent_id and nickname', async () => {
+      wireTmux()
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      writeRun(makeRun('ij-run'))
+      writeAgent(makeAgent('ij-agent-full-id-9012', 'ij-run', { nickname: 'anchor' }))
+
+      const { out } = await runCli(['interrupt', 'ij-agent', '--json'])
+      const parsed = JSON.parse(out) as Record<string, unknown>
+      expect(parsed).toEqual({ agent_id: 'ij-agent-full-id-9012', nickname: 'anchor' })
+    })
   })
 
   describe('stop and kill --json', () => {
@@ -442,6 +511,112 @@ describe('cli parity', () => {
       await expect(runCli(['kill', 'nj1-a', '--json'])).rejects.toMatchObject({
         message: 'process.exit(1)',
         cliErr: 'refusing to stop agent without --yes or ALLOW_DESTRUCTIVE=1',
+        cliOut: '',
+      })
+    })
+  })
+
+  describe('empty ids', () => {
+    // `stop "$RUN" --yes` with RUN unset reaches the CLI as an empty argument.
+    it.each([
+      { args: ['stop', '', '--yes'], error: 'a run id is required' },
+      { args: ['kill', '', '--yes'], error: 'an agent id is required' },
+      { args: ['delete-run', '', '--yes'], error: 'a run id is required' },
+      { args: ['approve', ''], error: 'an approval id is required' },
+      { args: ['deny', ''], error: 'an approval id is required' },
+      { args: ['add', 'codex', '--run', ''], error: 'a run id is required' },
+      { args: ['spawn', 'codex', '--run', ''], error: 'a run id is required' },
+    ])('refuses $args and leaves the only run, agent and approval alone', async ({ args, error }) => {
+      wireTmux()
+      const { writeRun, writeAgent, listRuns, listAgents } = await import('../src/core/runs.js')
+      const { createRunApproval, listRunApprovals } = await import('../src/core/approvals.js')
+      writeRun(makeRun('only'))
+      writeAgent(makeAgent('only-a', 'only'))
+      createRunApproval({ agent_id: 'only-a', action: 'deploy', summary: 'ship it' })
+
+      await expect(runCli(args)).rejects.toMatchObject({ message: 'process.exit(1)', cliErr: error })
+      expect(listRuns().map(run => [run.id, run.status])).toEqual([['only', 'running']])
+      expect(listAgents().map(agent => [agent.id, agent.ended_at])).toEqual([['only-a', null]])
+      expect(listRunApprovals().map(approval => approval.status)).toEqual(['pending'])
+    })
+
+    it('refuses an empty delete-history id and keeps the only record', async () => {
+      const { writeRun, archiveAndRemoveRun, listRunHistory } = await import('../src/core/runs.js')
+      writeRun(makeRun('kept', { status: 'ended', ended_at: '2026-01-01T01:00:00.000Z' }))
+      archiveAndRemoveRun('kept', 'ended')
+
+      await expect(runCli(['delete-history', '', '--yes'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: 'a history id is required',
+      })
+      expect(listRunHistory().map(record => record.id)).toEqual(['kept'])
+    })
+  })
+
+  describe('delete commands --json', () => {
+    it('prints the deleted agent record for delete --yes --json', async () => {
+      const { writeRun, writeAgent, listAgents } = await import('../src/core/runs.js')
+      writeRun(makeRun('dj1'))
+      writeAgent(makeAgent('dj1-a', 'dj1', { ended_at: '2026-01-01T01:00:00.000Z', task_status: 'done' }))
+      const [agent] = listAgents('dj1')
+
+      const { out } = await runCli(['delete', 'dj1-a', '--yes', '--json'])
+      expect(JSON.parse(out)).toEqual(agent)
+      expect(listAgents('dj1')).toHaveLength(0)
+    })
+
+    it('prints the archived history record for delete-run --yes --json', async () => {
+      const { writeRun, listRunHistory } = await import('../src/core/runs.js')
+      writeRun(makeRun('drj1', { status: 'ended', ended_at: '2026-01-01T01:00:00.000Z' }))
+
+      const { out } = await runCli(['delete-run', 'drj1', '--yes', '--json'])
+      expect(JSON.parse(out)).toEqual(listRunHistory().find(record => record.id === 'drj1'))
+    })
+
+    it('prints the deleted history record for delete-history --yes --json', async () => {
+      const { writeRun, archiveAndRemoveRun, listRunHistory } = await import('../src/core/runs.js')
+      writeRun(makeRun('dhj1', { status: 'ended', ended_at: '2026-01-01T01:00:00.000Z' }))
+      const record = archiveAndRemoveRun('dhj1', 'ended')
+
+      const { out } = await runCli(['delete-history', 'dhj1', '--yes', '--json'])
+      expect(JSON.parse(out)).toEqual(record)
+      expect(listRunHistory()).toHaveLength(0)
+    })
+
+    it('prints the deleted preset for delete-preset --yes --json', async () => {
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      const { listPresets } = await import('../src/core/store.js')
+      writeRun(makeRun('dpj1'))
+      writeAgent(makeAgent('dpj1-root', 'dpj1', { role: 'root', nickname: 'lead', provider: 'cc', task: '' }))
+      await runCli(['save-preset', 'dpj1', 'json-team'])
+      const preset = listPresets().find(preset => preset.name === 'json-team')
+
+      const { out } = await runCli(['delete-preset', 'json-team', '--yes', '--json'])
+      expect(JSON.parse(out)).toEqual(preset)
+      expect(listPresets()).toHaveLength(0)
+    })
+
+    it('refuses without --yes and prints no JSON on failure', async () => {
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      writeRun(makeRun('dnj1'))
+      writeAgent(makeAgent('dnj1-a', 'dnj1', { ended_at: '2026-01-01T01:00:00.000Z', task_status: 'done' }))
+
+      for (const [args, command] of [
+        [['delete', 'dnj1-a'], 'delete agent'],
+        [['delete-run', 'dnj1'], 'delete run'],
+        [['delete-history', 'dnj1'], 'delete history record'],
+        [['delete-preset', 'dnj1'], 'delete preset'],
+      ] as const) {
+        await expect(runCli([...args, '--json'])).rejects.toMatchObject({
+          message: 'process.exit(1)',
+          cliErr: `refusing to ${command} without --yes or ALLOW_DESTRUCTIVE=1`,
+          cliOut: '',
+        })
+      }
+
+      await expect(runCli(['delete-run', 'dnj1', '--yes', '--json'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: expect.stringMatching(/Stop run before deleting/),
         cliOut: '',
       })
     })
@@ -505,6 +680,55 @@ describe('cli parity', () => {
       })
       expect(listRuns()).toHaveLength(1)
     })
+
+    it('deletes the same ended run by its full id or a unique 8-character prefix', async () => {
+      const { writeRun, listRunHistory } = await import('../src/core/runs.js')
+      writeRun(makeRun('runpre-a-full', { status: 'ended', ended_at: '2026-01-01T01:00:00.000Z' }))
+      writeRun(makeRun('runpre-b-full', { status: 'ended', ended_at: '2026-01-01T01:00:00.000Z' }))
+
+      const { out } = await runCli(['delete-run', 'runpre-a', '--yes'])
+      expect(out).toMatch(/deleted runpre-a/)
+      expect(listRunHistory().map(r => r.id)).toEqual(['runpre-a-full'])
+
+      await runCli(['delete-run', 'runpre-b-full', '--yes'])
+      expect(listRunHistory().map(r => r.id).sort()).toEqual(['runpre-a-full', 'runpre-b-full'])
+    })
+
+    it('rejects an ambiguous run prefix and deletes nothing', async () => {
+      const { writeRun, readRun, listRunHistory } = await import('../src/core/runs.js')
+      for (const id of ['ambrun-aaaa', 'ambrun-bbbb']) {
+        writeRun(makeRun(id, { status: 'ended', ended_at: '2026-01-01T01:00:00.000Z' }))
+      }
+
+      await expect(runCli(['delete-run', 'ambrun', '--yes'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: expect.stringMatching(/ambiguous run id: ambrun-(aaaa|bbbb), ambrun-(aaaa|bbbb)/),
+        cliOut: '',
+      })
+      expect(readRun('ambrun-aaaa').id).toBe('ambrun-aaaa')
+      expect(readRun('ambrun-bbbb').id).toBe('ambrun-bbbb')
+      expect(listRunHistory()).toHaveLength(0)
+    })
+
+    it('refuses a still-running run named by its prefix', async () => {
+      const { writeRun, listRuns } = await import('../src/core/runs.js')
+      writeRun(makeRun('liverun-1234'))
+
+      await expect(runCli(['delete-run', 'liverun', '--yes'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: expect.stringMatching(/Stop run before deleting/),
+        cliOut: '',
+      })
+      expect(listRuns()).toHaveLength(1)
+    })
+
+    it('reports an unknown run id', async () => {
+      await expect(runCli(['delete-run', 'no-such-run', '--yes'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: expect.stringMatching(/Run not found: no-such-run/),
+        cliOut: '',
+      })
+    })
   })
 
   describe('history', () => {
@@ -516,6 +740,65 @@ describe('cli parity', () => {
       const { out } = await runCli(['history', '--json'])
       const records = JSON.parse(out) as Array<{ id: string }>
       expect(records.map(r => r.id)).toContain('h1')
+    })
+
+    async function seedHistory(): Promise<void> {
+      const { writeRun, archiveAndRemoveRun } = await import('../src/core/runs.js')
+      const dir = join(tmpDir, 'history', 'runs')
+      mkdirSync(dir, { recursive: true })
+      // Archived oldest first, so the newest-first order is old-ended, mid-stale, new-ended.
+      const seeds = [
+        { id: 'old-ended', status: 'ended', archived_at: '2026-01-01T00:00:00.000Z' },
+        { id: 'mid-stale', status: 'stale', archived_at: '2026-01-02T00:00:00.000Z' },
+        { id: 'new-ended', status: 'ended', archived_at: '2026-01-03T00:00:00.000Z' },
+      ] as const
+      for (const seed of seeds) {
+        writeRun(makeRun(seed.id, { status: 'ended', ended_at: seed.archived_at }))
+        const record = archiveAndRemoveRun(seed.id, seed.status)
+        writeFileSync(join(dir, `${seed.id}.json`), JSON.stringify({ ...record, archived_at: seed.archived_at }))
+      }
+    }
+
+    async function historyIds(args: string[]): Promise<string[]> {
+      const { out } = await runCli(['history', ...args, '--json'])
+      return (JSON.parse(out) as Array<{ id: string }>).map(r => r.id)
+    }
+
+    it('filters history by status', async () => {
+      await seedHistory()
+      expect(await historyIds(['--status', 'stale'])).toEqual(['mid-stale'])
+      expect(await historyIds(['--status', 'ended'])).toEqual(['new-ended', 'old-ended'])
+
+      const { out } = await runCli(['history', '--status', 'stale'])
+      expect(out).toContain('mid-stale')
+      expect(out).not.toContain('ended')
+    })
+
+    it('limits history to the newest records after the status filter', async () => {
+      await seedHistory()
+      expect(await historyIds([])).toEqual(['new-ended', 'mid-stale', 'old-ended'])
+      expect(await historyIds(['--limit', '2'])).toEqual(['new-ended', 'mid-stale'])
+      expect(await historyIds(['--status', 'ended', '--limit', '1'])).toEqual(['new-ended'])
+
+      const { out } = await runCli(['history', '--limit', '1'])
+      expect(out.trim().split('\n')).toHaveLength(1)
+      expect(out).toContain('new-ended')
+    })
+
+    it('rejects an unknown status and a non-positive limit', async () => {
+      await seedHistory()
+      await expect(runCli(['history', '--status', 'nope'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: expect.stringContaining('--status'),
+        cliOut: '',
+      })
+      for (const limit of ['0', '-1', 'two']) {
+        await expect(runCli(['history', '--limit', limit])).rejects.toMatchObject({
+          message: 'process.exit(1)',
+          cliErr: expect.stringContaining('--limit'),
+          cliOut: '',
+        })
+      }
     })
 
     it('deletes a history record with --yes and refuses without it', async () => {
@@ -569,6 +852,62 @@ describe('cli parity', () => {
     })
   })
 
+  describe('runs filters', () => {
+    function mockRunSessions(sessions: string[]): void {
+      execFileSync.mockImplementation((file: string, args: string[]) => {
+        if (file === 'tmux' && args[0] === 'list-sessions') return sessions.join('\n')
+        return ''
+      })
+    }
+
+    async function seedRuns(): Promise<void> {
+      const { writeRun } = await import('../src/core/runs.js')
+      writeRun(makeRun('live1', { name: 'Live Alpha' }))
+      writeRun(makeRun('stale1', { name: 'Stale Beta' }))
+    }
+
+    it('filters running and stale runs by --status', async () => {
+      mockRunSessions(['reeves-live1'])
+      await seedRuns()
+      const running = JSON.parse((await runCli(['runs', '--json', '--status', 'running'])).out) as Array<{ id: string, view_status: string }>
+      expect(running.map(run => run.id)).toEqual(['live1'])
+      expect(running[0]?.view_status).toBe('running')
+      const stale = JSON.parse((await runCli(['runs', '--json', '--status', 'stale'])).out) as Array<{ id: string, view_status: string }>
+      expect(stale.map(run => run.id)).toEqual(['stale1'])
+      expect(stale[0]?.view_status).toBe('stale')
+    })
+
+    it('filters by a case-insensitive --name substring alone and with --status', async () => {
+      mockRunSessions(['reeves-live1'])
+      await seedRuns()
+      const byName = JSON.parse((await runCli(['runs', '--json', '--name', 'ALPHA'])).out) as Array<{ id: string }>
+      expect(byName.map(run => run.id)).toEqual(['live1'])
+      const both = JSON.parse((await runCli(['runs', '--json', '--status', 'stale', '--name', 'beta'])).out) as Array<{ id: string }>
+      expect(both.map(run => run.id)).toEqual(['stale1'])
+      const none = JSON.parse((await runCli(['runs', '--json', '--status', 'running', '--name', 'beta'])).out) as Array<{ id: string }>
+      expect(none).toEqual([])
+    })
+
+    it('applies the same filters to text and JSON output', async () => {
+      mockRunSessions(['reeves-live1'])
+      await seedRuns()
+      const json = JSON.parse((await runCli(['runs', '--json', '--status', 'stale', '--name', 'beta'])).out) as Array<{ id: string }>
+      const text = (await runCli(['runs', '--status', 'stale', '--name', 'beta'])).out
+      expect(json.map(run => run.id)).toEqual(['stale1'])
+      expect(text).toContain('Stale Beta')
+      expect(text).toContain('stale1')
+      expect(text).not.toContain('Live Alpha')
+    })
+
+    it('rejects an unknown --status with a usage error', async () => {
+      await expect(runCli(['runs', '--status', 'paused'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: 'invalid --status: paused (allowed: running, stale)',
+        cliOut: '',
+      })
+    })
+  })
+
   describe('providers', () => {
     it('lists providers with availability as JSON', async () => {
       execFileSync.mockImplementation(() => { throw new Error('which: not found') })
@@ -594,6 +933,27 @@ describe('cli parity', () => {
       // hermes only has its own id as an alias, so no alias suffix is printed.
       const hermesLine = out.match(/^\S+\s+hermes\s.*$/m)![0]
       expect(hermesLine).not.toContain('aliases:')
+    })
+
+    it('filters to available providers in text, JSON, and with --models', async () => {
+      execFileSync.mockImplementation((file: string, args: string[]) => {
+        if (file === 'which' && args[0] === 'claude') return '/usr/bin/claude'
+        throw new Error('which: not found')
+      })
+      const { out: json } = await runCli(['providers', '--available', '--json'])
+      const providers = JSON.parse(json) as Array<{ id: string; available: boolean }>
+      expect(providers.map(provider => provider.id)).toEqual(['cc'])
+      expect(providers[0]?.available).toBe(true)
+
+      const { out: text } = await runCli(['providers', '--available'])
+      expect(text).toMatch(/^ok\s+cc\s/m)
+      expect(text).not.toMatch(/^--\s/m)
+      expect((await runCli(['providers'])).out).toMatch(/^--\s+codex\s/m)
+
+      const { out: withModels } = await runCli(['providers', '--available', '--models'])
+      expect(withModels).toMatch(/^ok\s+cc\s/m)
+      expect(withModels).not.toMatch(/^--\s/m)
+      expect(withModels.split('\n').some(line => line.startsWith('      '))).toBe(true)
     })
   })
 
@@ -684,6 +1044,97 @@ describe('cli parity', () => {
       const { out } = await runCli(['approvals', '--json'])
       const items = JSON.parse(out) as Array<{ id: string; status: string }>
       expect(items.map(i => i.id)).toContain(approval.id)
+    })
+
+    it('filters by run and status, and names the status when empty', async () => {
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      const { createRunApproval, resolveRunApproval } = await import('../src/core/approvals.js')
+      // Ids share a prefix so `ap5` resolves by prefix, not exact id.
+      writeRun(makeRun('ap5deadbeef'))
+      writeAgent(makeAgent('ap5-a', 'ap5deadbeef'))
+      writeRun(makeRun('ap6deadbeef'))
+      writeAgent(makeAgent('ap6-a', 'ap6deadbeef'))
+      const pending = createRunApproval({ agent_id: 'ap5-a', action: 'deploy', summary: 'ship it' })
+      const denied = createRunApproval({ agent_id: 'ap5-a', action: 'rollback', summary: 'revert it' })
+      resolveRunApproval(denied.id, 'denied')
+      const other = createRunApproval({ agent_id: 'ap6-a', action: 'deploy', summary: 'other run' })
+
+      const byRun = await runCli(['approvals', '--run', 'ap5dead'])
+      expect(byRun.out).toContain(pending.id.slice(0, 8))
+      expect(byRun.out).not.toContain(other.id.slice(0, 8))
+
+      const byStatus = await runCli(['approvals', '--status', 'denied'])
+      expect(byStatus.out).toContain(denied.id.slice(0, 8))
+      expect(byStatus.out).not.toContain(pending.id.slice(0, 8))
+
+      const runJson = JSON.parse((await runCli(['approvals', '--run', 'ap5dead', '--json'])).out) as Array<{ id: string }>
+      expect(runJson.map(item => item.id)).toEqual([pending.id])
+
+      // A run name with the denied status: the other run's denied approval
+      // must not leak through the intersection of the two filters.
+      const otherRun = JSON.parse(
+        (await runCli(['approvals', '--run', 'run-ap6deadbeef', '--status', 'denied', '--json'])).out,
+      ) as Array<{ id: string }>
+      expect(otherRun).toEqual([])
+
+      const empty = await runCli(['approvals', '--status', 'expired'])
+      expect(empty.out).toBe('no expired approvals')
+    })
+
+    it('rejects an unknown status or run', async () => {
+      await expect(runCli(['approvals', '--status', 'nope'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: expect.stringContaining('--status must be one of pending, approved, denied, expired'),
+        cliOut: '',
+      })
+
+      await expect(runCli(['approvals', '--run', 'no-such-run'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: expect.stringContaining('run not found: no-such-run'),
+        cliOut: '',
+      })
+    })
+
+    it('filters by risk and composes with run, status, and JSON', async () => {
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      const { createRunApproval, resolveRunApproval } = await import('../src/core/approvals.js')
+      writeRun(makeRun('ap7deadbeef'))
+      writeAgent(makeAgent('ap7-a', 'ap7deadbeef'))
+      writeRun(makeRun('ap8deadbeef'))
+      writeAgent(makeAgent('ap8-a', 'ap8deadbeef'))
+      const high = createRunApproval({ agent_id: 'ap7-a', action: 'deploy', summary: 'ship it', risk: 'high' })
+      const medium = createRunApproval({ agent_id: 'ap7-a', action: 'rollback', summary: 'revert it', risk: 'medium' })
+      const low = createRunApproval({ agent_id: 'ap8-a', action: 'lint', summary: 'format it', risk: 'low' })
+      const deniedHigh = createRunApproval({ agent_id: 'ap7-a', action: 'drop', summary: 'drop it', risk: 'high' })
+      resolveRunApproval(deniedHigh.id, 'denied')
+
+      const byRisk = await runCli(['approvals', '--risk', 'high'])
+      expect(byRisk.out).toContain(high.id.slice(0, 8))
+      expect(byRisk.out).not.toContain(medium.id.slice(0, 8))
+      expect(byRisk.out).not.toContain(low.id.slice(0, 8))
+      expect(byRisk.out).not.toContain(deniedHigh.id.slice(0, 8))
+
+      const omitted = JSON.parse((await runCli(['approvals', '--json'])).out) as Array<{ id: string }>
+      expect(omitted.map(item => item.id).sort()).toEqual([high.id, medium.id, low.id].sort())
+
+      const composed = JSON.parse(
+        (await runCli(['approvals', '--run', 'ap7dead', '--status', 'pending', '--risk', 'high', '--json'])).out,
+      ) as Array<{ id: string; risk: string }>
+      expect(composed.map(item => item.id)).toEqual([high.id])
+      expect(composed.every(item => item.risk === 'high')).toBe(true)
+
+      const deniedByRisk = JSON.parse(
+        (await runCli(['approvals', '--status', 'denied', '--risk', 'high', '--json'])).out,
+      ) as Array<{ id: string }>
+      expect(deniedByRisk.map(item => item.id)).toEqual([deniedHigh.id])
+    })
+
+    it('rejects an unknown risk and lists the allowed values', async () => {
+      await expect(runCli(['approvals', '--risk', 'severe'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: expect.stringContaining('--risk must be one of low, medium, high'),
+        cliOut: '',
+      })
     })
 
     it('approve resolves a pending approval', async () => {
@@ -829,6 +1280,64 @@ describe('cli parity', () => {
       const removeCall = execFileSync.mock.calls.find(c => c[0] === 'claude' && c[1]?.[1] === 'remove')
       expect(removeCall?.[1]).toEqual(['mcp', 'remove', 'reevesagents'])
     })
+
+    describe('--json', () => {
+      const claude = { key: 'cc', label: 'Claude Code' }
+
+      beforeEach(() => {
+        process.exitCode = undefined
+        execFileSync.mockImplementation((file: string, args: string[]) => {
+          if ((file === 'which' || file === 'where') && args[0] === 'claude') return Buffer.from('/usr/bin/claude\n')
+          if (file === 'claude') return ''
+          throw new Error(`absent: ${file}`)
+        })
+      })
+
+      afterEach(() => {
+        process.exitCode = undefined
+        vi.doUnmock('../src/surfaces/mcp/installer.js')
+      })
+
+      function mockVerify(verify: { ok: boolean; detail: string }) {
+        vi.doMock('../src/surfaces/mcp/installer.js', async importOriginal => ({
+          ...await importOriginal<typeof import('../src/surfaces/mcp/installer.js')>(),
+          verifyServerLaunch: async () => verify,
+        }))
+      }
+
+      it.each([['attach', 'cc', '--json'], ['attach', '--json']])('%s %s prints the host results and the server check', async (...args) => {
+        const verify = { ok: true, detail: 'server started, 8 tools', toolCount: 8 }
+        mockVerify(verify)
+        const { out } = await runCli(args.filter(Boolean))
+        expect(JSON.parse(out)).toEqual({ results: [{ ...claude, ok: true, message: 'attached' }], verify })
+        expect(process.exitCode).toBeUndefined()
+      })
+
+      it('attach exits 1 when the server does not start', async () => {
+        const verify = { ok: false, detail: 'timed out' }
+        mockVerify(verify)
+        const { out } = await runCli(['attach', 'cc', '--json'])
+        expect(JSON.parse(out).verify).toEqual(verify)
+        expect(process.exitCode).toBe(1)
+      })
+
+      it('attach exits 1 when no host is installed', async () => {
+        execFileSync.mockImplementation((file: string) => { throw new Error(`absent: ${file}`) })
+        const { out } = await runCli(['attach', '--json'])
+        expect(JSON.parse(out)).toEqual({ results: [], verify: null })
+        expect(process.exitCode).toBe(1)
+      })
+
+      it('detach prints its result and exits 1 on failure', async () => {
+        const { out } = await runCli(['detach', 'cc', '--json'])
+        expect(JSON.parse(out)).toEqual({ ...claude, ok: true, message: 'detached' })
+        expect(process.exitCode).toBeUndefined()
+
+        const { out: failed } = await runCli(['detach', 'codex', '--json'])
+        expect(JSON.parse(failed)).toMatchObject({ key: 'codex', ok: false })
+        expect(process.exitCode).toBe(1)
+      })
+    })
   })
 
   describe('spawn launch knobs', () => {
@@ -891,6 +1400,47 @@ describe('cli parity', () => {
       expect(text).toMatch(/^fb-cx\s+fb\s+worker\s+blocked\s+/)
     })
 
+    it('sweeps attention before listing and names what a waiting agent needs', async () => {
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      const stored = { detail: 'old prompt', since: '2026-01-01T00:00:02.000Z' }
+      writeRun(makeRun('at'))
+      writeAgent(makeAgent('at-new', 'at', { provider: 'opencode', tmux_pane_id: '%1', task_note: 'my note' }))
+      writeAgent(makeAgent('at-old', 'at', { provider: 'opencode', tmux_pane_id: '%2', attention: { reason: 'approval', ...stored } }))
+      writeAgent(makeAgent('at-idle', 'at', { provider: 'opencode', tmux_pane_id: '%3' }))
+      const prompt = ['Permission required', '$ rm -rf build', 'Allow once  Allow always  Reject'].join('\n')
+      execFileSync.mockImplementation((_file: string, args: string[]) => {
+        if (args.includes('list-panes')) return '%1\n%2\n%3\n'
+        if (args.includes('capture-pane')) return args.includes('%1') ? prompt : 'idle'
+        return ''
+      })
+
+      const { out } = await runCli(['agents', 'at'])
+      const line = (id: string) => out.split('\n').find(text => text.startsWith(id.slice(0, 8)))
+      expect(line('at-new')).toMatch(/ {2}needs approval {2}my note$/)
+      // The prompt is gone from this pane, so the sweep cleared the stored state.
+      expect(line('at-old')).toMatch(/agent-at-old$/)
+      expect(line('at-idle')).toMatch(/agent-at-idle$/)
+
+      const { out: json } = await runCli(['agents', 'at', '--json'])
+      const agents = JSON.parse(json) as AgentRecord[]
+      expect(agents.find(agent => agent.id === 'at-new')?.attention).toMatchObject({ reason: 'approval', detail: '$ rm -rf build' })
+    })
+
+    it('shows the stored attention reason of an agent whose prompt is still open', async () => {
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      const attention = { reason: 'approval' as const, detail: '$ rm -rf build', since: '2026-01-01T00:00:02.000Z' }
+      writeRun(makeRun('as'))
+      writeAgent(makeAgent('as-w', 'as', { provider: 'opencode', attention }))
+      execFileSync.mockImplementation((_file: string, args: string[]) => {
+        if (args.includes('list-panes')) return '%1\n'
+        if (args.includes('capture-pane')) return 'Permission required\n$ rm -rf build\nAllow once  Allow always  Reject'
+        return ''
+      })
+
+      const { out } = await runCli(['agents', 'as'])
+      expect(out).toBe('as-w  as  worker  working  OpenCode CLI    default           agent-as-w  needs approval')
+    })
+
     it('rejects an unknown --status or --provider', async () => {
       const badStatus = await runCli(['agents', '--status', 'stuck']).catch((err: unknown) => err)
       expect(badStatus).toBeInstanceOf(Error)
@@ -916,6 +1466,27 @@ describe('cli parity', () => {
       expect(text).toContain('(aliases:')
       expect(text.split('\n').some(line => line.startsWith('      '))).toBe(true)
     })
+
+    it('reports which providers honor --effort and --auth-mode', async () => {
+      execFileSync.mockImplementation(() => { throw new Error('which: not found') })
+      const { out } = await runCli(['providers', '--json'])
+      const providers = JSON.parse(out) as Array<{ id: string; supports_effort: boolean; supports_auth_mode: boolean }>
+      const byId = (id: string) => providers.find(p => p.id === id)!
+      expect(byId('cc')).toMatchObject({ supports_effort: true, supports_auth_mode: true })
+      expect(byId('codex')).toMatchObject({ supports_effort: true, supports_auth_mode: false })
+      expect(byId('kimi')).toMatchObject({ supports_effort: false, supports_auth_mode: false })
+
+      const { out: text } = await runCli(['providers'])
+      const ccLine = text.match(/^\S+\s+cc\s.*$/m)![0]
+      expect(ccLine).toMatch(/Claude Code.*\beffort\b/)
+      expect(ccLine).toContain('auth-mode')
+      const codexLine = text.match(/^\S+\s+codex\s.*$/m)![0]
+      expect(codexLine).toMatch(/\beffort\b/)
+      expect(codexLine).not.toContain('auth-mode')
+      const kimiLine = text.match(/^\S+\s+kimi\s.*$/m)![0]
+      expect(kimiLine).not.toMatch(/\beffort\b/)
+      expect(kimiLine).not.toContain('auth-mode')
+    })
   })
 
   describe('config', () => {
@@ -930,6 +1501,26 @@ describe('cli parity', () => {
       expect(got.trim()).toBe('25')
     })
 
+    it('prints the saved value as JSON when setting with --json', async () => {
+      const { out: number } = await runCli(['config', 'max_agents', '20', '--json'])
+      expect(JSON.parse(number)).toBe(20)
+      const { out: text } = await runCli(['config', 'language', 'tr', '--json'])
+      expect(text).toBe('"tr"')
+      const { out: got } = await runCli(['config', 'language', '--json'])
+      expect(got).toBe(text)
+    })
+
+    it.each([
+      ['max_agents', '0', 'positive integer'],
+      ['bogus', '1', 'unknown config field'],
+    ])('reports a rejected %s on stderr only with --json', async (key, value, message) => {
+      await expect(runCli(['config', key, value, '--json'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliOut: '',
+        cliErr: expect.stringContaining(message),
+      })
+    })
+
     it('sets language and rejects invalid input', async () => {
       const { out } = await runCli(['config', 'language', 'tr'])
       expect(out).toMatch(/language = tr/)
@@ -939,6 +1530,41 @@ describe('cli parity', () => {
   })
 
   describe('presets', () => {
+    it('shows the root and worker slots of one preset, and returns the stored object as JSON', async () => {
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      const { listPresets } = await import('../src/core/store.js')
+      writeRun(makeRun('show'))
+      writeAgent(makeAgent('show-root', 'show', {
+        role: 'root', nickname: 'lead', provider: 'cc', model: 'sonnet',
+        effort: 'high', auth_mode: 'default', permissions: 'skip', working_dir: '/work/lead',
+      }))
+      writeAgent(makeAgent('show-worker', 'show', {
+        nickname: 'review', provider: 'codex', model: 'gpt',
+        effort: 'medium', auth_mode: 'api-key', permissions: 'ask', working_dir: '/work/review',
+      }))
+      await runCli(['save-preset', 'show', 'my-team', 'Review changes'])
+      await runCli(['save-preset', 'show', 'my-team-extra'])
+
+      const { out, err } = await runCli(['show-preset', 'my-team'])
+      expect(err).toBe('')
+      expect(out.split('\n')).toEqual([
+        'my-team',
+        'Review changes',
+        'root    lead  cc  sonnet  effort high  auth default  permissions skip  cwd /work/lead',
+        'worker  review  codex  gpt  effort medium  auth api-key  permissions ask  cwd /work/review',
+      ])
+      const { out: json } = await runCli(['show-preset', 'my-team', '--json'])
+      expect(JSON.parse(json)).toEqual(listPresets().find(preset => preset.name === 'my-team'))
+    })
+
+    it('rejects an unknown preset without printing a record', async () => {
+      await expect(runCli(['show-preset', 'ghost', '--json'])).rejects.toMatchObject({
+        message: 'process.exit(1)',
+        cliErr: 'preset not found: ghost',
+        cliOut: '',
+      })
+    })
+
     it('saves a run as a preset, lists, starts, and deletes it', async () => {
       wireTmux()
       const { writeRun, writeAgent } = await import('../src/core/runs.js')
@@ -1003,6 +1629,18 @@ describe('cli parity', () => {
         { nickname: 'lead', provider: 'cc', role: 'root' },
         { nickname: 'hand', provider: 'codex', role: 'worker' },
       ])
+    })
+
+    it('prints the saved preset as JSON under save-preset --json matching show-preset --json', async () => {
+      const { writeRun, writeAgent } = await import('../src/core/runs.js')
+      writeRun(makeRun('pr-json'))
+      writeAgent(makeAgent('pr-json-root', 'pr-json', { role: 'root', nickname: 'lead', provider: 'cc', task: '' }))
+      writeAgent(makeAgent('pr-json-w', 'pr-json', { role: 'worker', nickname: 'hand', provider: 'codex', task: '' }))
+
+      const { out: savedJson } = await runCli(['save-preset', 'pr-json', 'json-saved', 'team', 'desc', '--json'])
+      const parsedSaved = JSON.parse(savedJson)
+      const { out: shownJson } = await runCli(['show-preset', 'json-saved', '--json'])
+      expect(parsedSaved).toEqual(JSON.parse(shownJson))
     })
   })
 
@@ -1160,6 +1798,49 @@ describe('wait and peek option parsing', () => {
     expect(explicit.out.trim().split('\n')).toEqual(['line-39', 'line-40'])
   })
 
+  it('uses the configured peek line count for wait unless -n overrides it', async () => {
+    wireTmux()
+    const tmux = execFileSync.getMockImplementation()!
+    const idlePane = [
+      ...Array.from({ length: 30 }, (_, index) => `line-${index + 1}`),
+      '› Ask Codex to do anything',
+      '',
+      '  GPT-6-Luna high · ~/projects/reevesagents-flow',
+      '  ← for agents · ? for shortcuts',
+    ].join('\n')
+    execFileSync.mockImplementation((file: string, args: string[]) =>
+      args.includes('capture-pane') ? idlePane : tmux(file, args))
+    const { setConfigValues } = await import('../src/core/config.js')
+    const { writeRun, writeAgent } = await import('../src/core/runs.js')
+    setConfigValues({ peek_lines: 5 })
+    writeRun(makeRun('rw'))
+    writeAgent(makeAgent('rw-root', 'rw', { role: 'root', provider: 'codex' }))
+
+    const configured = await runCli(['wait', 'rw-root'])
+    expect(configured.out.split('\n')).toEqual([
+      'line-30',
+      '› Ask Codex to do anything',
+      '',
+      '  GPT-6-Luna high · ~/projects/reevesagents-flow',
+      '  ← for agents · ? for shortcuts',
+    ])
+    const explicit = await runCli(['wait', 'rw-root', '-n', '2'])
+    expect(explicit.out.split('\n')).toEqual([
+      '  GPT-6-Luna high · ~/projects/reevesagents-flow',
+      '  ← for agents · ? for shortcuts',
+    ])
+  })
+
+  it('documents peek_lines as the default in wait --help', async () => {
+    const program = await loadCli()
+    const wait = program.commands.find(command => command.name() === 'wait')!
+    let help = ''
+    wait.configureOutput({ writeOut: text => { help += text } })
+    wait.outputHelp()
+    expect(help).toContain('peek_lines')
+    expect(help).not.toContain('(default: "20")')
+  })
+
   it('rejects partial numbers, fractions, negatives and junk for wait --timeout', async () => {
     await expectParseError(['wait', 'ghost', '--timeout', '5m'], '--timeout must be a whole number, got "5m"')
     await expectParseError(['wait', 'ghost', '--timeout', '300s'], '--timeout must be a whole number, got "300s"')
@@ -1250,5 +1931,82 @@ describe('CLI entry routing', () => {
       exitCode: 1,
     })
     expect(errors.join('')).toContain("error: unknown command 'definitely-not-a-command'")
+  })
+})
+
+describe('wait --json failure reasons (issue #592)', () => {
+  async function seedAgent(id: string, overrides: Partial<AgentRecord> = {}) {
+    wireTmux()
+    const { writeRun, writeAgent } = await import('../src/core/runs.js')
+    writeRun(makeRun('rr'))
+    writeAgent(makeAgent(id, 'rr', overrides))
+  }
+
+  async function failedJson(args: string[]) {
+    let caught: (Error & { cliOut?: string, cliErr?: string }) | null = null
+    try {
+      await runCli(args)
+    } catch (error) {
+      caught = error as Error & { cliOut?: string, cliErr?: string }
+    }
+    expect(caught, `expected ${args.join(' ')} to exit non-zero`).not.toBeNull()
+    return { error: caught!, json: JSON.parse(caught!.cliOut ?? '') as Record<string, unknown> }
+  }
+
+  it('includes the core reason for a gone agent and exits 3', async () => {
+    const { error, json } = await failedJson(['wait', 'ghost', '--json', '--timeout', '5'])
+    expect(error.message).toContain('process.exit(3)')
+    expect(json).toMatchObject({ state: 'gone', lines: [] })
+    expect(json.reason).toBe(error.cliErr)
+    expect(String(json.reason)).toContain('ghost')
+  })
+
+  it('includes the core reason for a provider with no detector and exits 2', async () => {
+    await seedAgent('rr-qwen', { provider: 'qwen' })
+    const { waitForAgentIdle } = await import('../src/core/runtime.js')
+    const core = waitForAgentIdle('rr-qwen', { timeoutSeconds: 5 })
+    expect(core.state).toBe('no_detector')
+    const { error, json } = await failedJson(['wait', 'rr-qwen', '--json', '--timeout', '5'])
+    expect(error.message).toContain('process.exit(2)')
+    expect(json.state).toBe('no_detector')
+    expect(json.reason).toBe(core.reason)
+  })
+
+  it('includes the timeout explanation and the last captured lines and exits 1', async () => {
+    await seedAgent('rr-codex', { provider: 'codex' })
+    const tmux = execFileSync.getMockImplementation()!
+    const busy = ['  ◦ Working (8s • esc to interrupt)', '', '› Ask Codex to do anything'].join('\n')
+    execFileSync.mockImplementation((file: string, args: string[]) =>
+      args.includes('capture-pane') ? busy : tmux(file, args))
+    const { error, json } = await failedJson(['wait', 'rr-codex', '--json', '--timeout', '1'])
+    expect(error.message).toContain('process.exit(1)')
+    expect(json.state).toBe('timeout')
+    expect(json.reason).toBe('timed out after 1s waiting for rr-codex to go idle')
+    expect(json.reason).toBe(error.cliErr)
+    expect((json.lines as string[]).some((l) => l.includes('Working (8s'))).toBe(true)
+  })
+
+  it('keeps the idle JSON shape without a reason field', async () => {
+    await seedAgent('rr-codex', { provider: 'codex' })
+    const tmux = execFileSync.getMockImplementation()!
+    const idle = ['› Ask Codex to do anything', '', '  GPT-6-Luna high · ~/projects/reevesagents-flow'].join('\n')
+    execFileSync.mockImplementation((file: string, args: string[]) =>
+      args.includes('capture-pane') ? idle : tmux(file, args))
+    const { out } = await runCli(['wait', 'rr-codex', '--json', '--timeout', '5'])
+    const json = JSON.parse(out) as Record<string, unknown>
+    expect(json.state).toBe('idle')
+    expect(Object.keys(json).sort()).toEqual(['agent_id', 'lines', 'state'])
+  })
+
+  it('leaves text output unchanged for a gone agent', async () => {
+    let caught: (Error & { cliOut?: string, cliErr?: string }) | null = null
+    try {
+      await runCli(['wait', 'ghost', '--timeout', '5'])
+    } catch (error) {
+      caught = error as Error & { cliOut?: string, cliErr?: string }
+    }
+    expect(caught!.message).toContain('process.exit(3)')
+    expect(caught!.cliOut).toBe('')
+    expect(caught!.cliErr).toContain('ghost')
   })
 })

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import type { AgentRecord, RunRecord } from '../src/core/types.js'
+import type { AgentRecord, Provider, RunRecord } from '../src/core/types.js'
 
 // Parity coverage for the MCP control surface: the spawn launch knobs
 // (permissions / auth_mode / effort) reaching the runtime, the three delete
@@ -161,6 +161,17 @@ describe('mcp parity tools', () => {
       expect(readAgent('slim-spawn-run', agent.id).task).toBe('write the whole brief here')
     })
 
+    it('accepts a provider alias that list_providers advertises', async () => {
+      const { writeRun, readAgent } = await import('../src/core/runs.js')
+      writeRun(makeRun('alias-spawn-run'))
+
+      const result = await call('spawn', { run_id: 'alias-spawn-run', provider: 'claude' })
+      expect(result.isError).toBeUndefined()
+      const agent = payload(result)
+      expect(agent.provider).toBe('cc')
+      expect(readAgent('alias-spawn-run', agent.id).provider).toBe('cc')
+    })
+
     it('falls back to the global default for an unknown permissions value', async () => {
       const { writeRun } = await import('../src/core/runs.js')
       writeRun(makeRun('bad-perm-run'))
@@ -192,6 +203,62 @@ describe('mcp parity tools', () => {
       expect(shellCommand).toContain('--effort')
       expect(shellCommand).toContain('high')
       expect(shellCommand).toContain('--bare')
+    })
+  })
+
+  describe('spawn identifiers', () => {
+    // The host CLI is detected and the session run is held at module load, so each
+    // case loads a fresh server with a fixed host.
+    async function freshServer(host: Provider | null) {
+      vi.resetModules()
+      vi.doMock('../src/surfaces/mcp/host.js', () => ({ detectHostProvider: () => host }))
+      const { handleAgentMcpTool } = await import('../src/surfaces/mcp/server.js')
+      return async (name: string, args: Record<string, unknown>) => {
+        const result = await handleAgentMcpTool(name, args) as ToolResult
+        expect(result.isError, result.content[0]!.text).toBeUndefined()
+        return payload(result)
+      }
+    }
+
+    afterEach(() => {
+      vi.doUnmock('../src/surfaces/mcp/host.js')
+      vi.resetModules()
+    })
+
+    it('returns agent_id and run_id on the first and later spawns', async () => {
+      const ok = await freshServer(null)
+
+      const first = await ok('spawn', { provider: 'cc' })
+      expect(first.agents).toHaveLength(1)
+      expect(first.agent_id).toBe(first.agents[0].id)
+      expect(first.run_id).toBe(first.run.id)
+
+      const later = await ok('spawn', { provider: 'codex' })
+      expect(later.agent_id).toBe(later.id)
+      expect(later.run_id).toBe(first.run_id)
+      expect(later.provider).toBe('codex')
+
+      const explicit = await ok('spawn', { run_id: first.run_id, provider: 'kimi' })
+      expect(explicit.agent_id).toBe(explicit.id)
+      expect(explicit.run_id).toBe(first.run_id)
+      expect(new Set([first.agent_id, later.agent_id, explicit.agent_id]).size).toBe(3)
+
+      // The documented ids work as they are in the tools that take them.
+      expect(await ok('read', { agent_id: first.agent_id })).toBe('ready')
+      expect((await ok('stop', { run_id: first.run_id })).id).toBe(first.run.id)
+    })
+
+    it('returns the windowed agent, not the headless host, on a first spawn from a host CLI', async () => {
+      const ok = await freshServer('cc')
+
+      const first = await ok('spawn', { provider: 'codex' })
+      const [head, worker] = first.agents
+      expect(head.headless).toBe(true)
+      expect(first.run.root_agent_id).toBe(head.id)
+      expect(worker.provider).toBe('codex')
+      expect(first.agent_id).toBe(worker.id)
+      expect(first.run_id).toBe(first.run.id)
+      expect(await ok('read', { agent_id: first.agent_id })).toBe('ready')
     })
   })
 
@@ -379,6 +446,7 @@ describe('mcp parity tools', () => {
       expect(guide.mimeType).toBe('text/markdown')
       expect(guide.text).toMatch(/list_providers/)
       expect(guide.text).toMatch(/send_key/)
+      expect(guide.text).toMatch(/peek_lines/)
     })
 
     it('rejects an unknown resource uri', async () => {

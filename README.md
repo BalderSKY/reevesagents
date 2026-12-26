@@ -23,6 +23,7 @@
   <a href="https://github.com/EschatiaLabs/reevesagents/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22"><img alt="Help wanted issues" src="https://img.shields.io/github/issues/EschatiaLabs/reevesagents/help%20wanted?style=flat-square&label=help%20wanted&color=1A202C"></a>
   <a href="https://www.npmjs.com/package/reevesagents"><img alt="ReevesAgents downloads on npm" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fmertkayacs%2Fmertkayacs%2Fdata%2Ftotals.json&query=%24.projects.reevesagents.byPlatform.npm&label=downloads&style=flat-square&color=8A6D3B&logo=npm&logoColor=white"></a>
   <a href="https://glama.ai/mcp/servers/mertkayacs/reevesagents"><img alt="Listed on Glama" src="https://img.shields.io/badge/Glama-listed-1A202C?style=flat-square"></a>
+  <a href="https://hol.org/registry/plugins/EschatiaLabs%2Freevesagents"><img alt="Listed on HOL Registry" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3DEschatiaLabs%252Freevesagents%26metric%3Dlisted&style=flat-square"></a>
 </p>
 
 <p align="center">
@@ -116,7 +117,7 @@ You already use these CLIs, and you are already signed in to them. ReevesAgents 
 **Run a team**
 
 - `reevesagents spawn provider[:nickname[:model]]` starts a run. The first agent leads and the rest join as workers, and `reevesagents add` grows the latest run.
-- Per agent you choose the model, the permission mode (ask first, or skip with each CLI's own bypass flag), reasoning effort for Claude Code and Codex, and extra launch flags.
+- Per agent you choose the model, the permission mode (ask first, or skip with each CLI's own bypass flag), reasoning effort for Claude Code, Codex and Antigravity CLI, and extra launch flags.
 - Presets save a live run and start it again later. Ended runs move to history, and `reap` ends zombie agents and orphan tmux sessions.
 
 **Watch and steer**
@@ -201,7 +202,7 @@ claude plugin install reevesagents@reevesagents
 
 ## Supported CLIs
 
-Use the id in a spawn spec such as `codex:tests`. Aliases like `claude` work there too, while `attach` and `detach` take the id.
+Use the id in a spawn spec such as `codex:tests`. Aliases like `claude` work there too, and `attach` and `detach` accept the id or a provider alias, for example `reevesagents attach claude`.
 
 | CLI | id | MCP host |
 |---|---|---|
@@ -231,7 +232,7 @@ Use the id in a spawn spec such as `codex:tests`. Aliases like `claude` work the
 | Junie CLI | `junie` |  |
 | GitHub Copilot CLI | `copilot` |  |
 | Cursor CLI | `cursor` |  |
-| Rovo Dev CLI | `rovo` |  |
+| Rovo CLI | `rovo` |  |
 
 <sub>Antigravity CLI (`agy`) is the successor to Gemini CLI, and `gemini` is being superseded by it; `gemini` stays supported for now. Antigravity has no fixed model catalog: pick any id printed by `agy models` and it is forwarded with `--model`.</sub>
 
@@ -241,7 +242,9 @@ Use the id in a spawn spec such as `codex:tests`. Aliases like `claude` work the
 
 <sub>Oh My Hermes (`omh`) opens its own interactive TUI. Configure its model and approval policy inside OMH; ReevesAgents does not translate model, auth, effort, or permission selections into unsupported OMH flags. Profile and native resume options can be supplied with the existing extra launch flags (`-p work --resume <session-id>`). Initial task delivery is manual: the task stays `queued` with an explanatory note, and ReevesAgents schedules no startup paste, Enter, or screen polling for OMH. Open the pane, complete any session picker, inspect the current draft, then enter the task yourself or explicitly use `reevesagents send <agent-id> "text"` followed by `reevesagents key <agent-id> enter`. These explicit controls remain available; other providers retain their existing startup behavior. Guarded automation is unavailable because OMH has no verified busy detector.</sub>
 
-<sub>The binary on your PATH matches the id, except `claude` (cc), `kiro-cli` (kiro), `qodercli` (qoder), `cursor-agent` (cursor) and `acli` (rovo). `reevesagents providers` shows which of them it finds, with their aliases and suggested models.</sub>
+<sub>`rovo` launches Rovo CLI (`rovo run`), which replaces Rovo Dev CLI (`acli rovodev run`). A machine with only `acli` shows `rovo` as not installed; install Rovo CLI and sign in to it.</sub>
+
+<sub>The binary on your PATH matches the id, except `claude` (cc), `kiro-cli` (kiro), `qodercli` (qoder) and `cursor-agent` (cursor). `reevesagents providers` shows which of them it finds, with their aliases and suggested models.</sub>
 
 ## FAQ
 

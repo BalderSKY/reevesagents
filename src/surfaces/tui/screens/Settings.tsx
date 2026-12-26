@@ -46,7 +46,7 @@ const CONFIG_PATHS = {
   junie: '~/.junie/config.json',
   copilot: '~/.copilot',
   cursor: '~/.cursor/cli-config.json',
-  rovo: '~/.rovodev/config.yml',
+  rovo: '~/.rovo/config.yml',
 }
 
 const PROVIDER_LABEL_WIDTH = Math.max(...PROVIDERS.map(provider => providerDisplayName(provider).length))
@@ -230,7 +230,7 @@ export function Settings() {
           {selectableRows.length > compactRowCount && (
             <Row
               selected={false}
-              primary={`${compactFirstRow + 1}-${compactFirstRow + compactRows.length} of ${selectableRows.length}`}
+              primary={t('runtime.pageRange', { from: compactFirstRow + 1, to: compactFirstRow + compactRows.length, total: selectableRows.length })}
               trailing="scroll with arrows"
               disabled
             />
