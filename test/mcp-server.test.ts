@@ -423,7 +423,7 @@ describe('handleAgentMcpTool', () => {
     })
   })
 
-  const TOOL_DESCRIPTION_BUDGET = 20902
+  const TOOL_DESCRIPTION_BUDGET = 20934
 
   describe('multiplexer wording', () => {
     const originalPlatform = process.platform
@@ -447,8 +447,8 @@ describe('handleAgentMcpTool', () => {
   })
 
   describe('tool description size', () => {
-    // 20902 characters over 40 tools on Windows, 20884 elsewhere, measured on this tree. It is up from 20851 because
-    // #695 added
+    // 20934 characters over 40 tools on Windows, 20916 elsewhere, measured on this tree. It is up from 20884 because
+    // #662 made the run_id description of spawn say when the session run is used, from 20851 because #695 added
     // the status and limit filters to list_history, from 20818 because #686 added
     // the kind and severity filters to list_notifications, and from 20789 because #685 added
     // the risk filter to list_approvals. Before that it went up from 20471 because #376
