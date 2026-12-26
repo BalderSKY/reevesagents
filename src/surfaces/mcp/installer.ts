@@ -445,6 +445,8 @@ export function attach(cli: string, force = false, tools: ToolSet = 'full'): Att
     if (host.provider === 'grok') {
       const attached = grokAttached(host)
       if (attached && !force) return { key, label, ok: true, message: 'already attached' }
+    } else if (!force && isAttached(host)) {
+      return { key, label, ok: true, message: 'already attached' }
     }
     if (force && host.remove && host.provider !== 'grok') {
       try { runHostCommand(host, host.remove) } catch { /* nothing to remove; fine */ }

@@ -448,6 +448,28 @@ describe('mcp installer', () => {
       expect(attach('claude-code')).toEqual({ key: 'cc', label: 'Claude Code', ok: true, message: 'attached' })
       expect(execFileSync.mock.calls.some(c => c[0] === 'claude' && c[1]?.[1] === 'add')).toBe(true)
     })
+
+    it('reports already attached for a repeated single-host attach without adding again', async () => {
+      wireEnv({
+        installed: new Set(['claude']),
+        listOutput: { claude: 'reevesagents: reevesagents mcp - ✓ Connected' },
+      })
+      const { attach } = await loadInstaller()
+
+      expect(attach('cc')).toEqual({ key: 'cc', label: 'Claude Code', ok: true, message: 'already attached' })
+      expect(execFileSync.mock.calls.some(c => c[0] === 'claude' && c[1]?.[1] === 'add')).toBe(false)
+    })
+
+    it('still adds when only a similarly named server is registered', async () => {
+      wireEnv({
+        installed: new Set(['claude']),
+        listOutput: { claude: 'reevesagents-extras: some other server - ✓ Connected' },
+      })
+      const { attach } = await loadInstaller()
+
+      expect(attach('cc')).toEqual({ key: 'cc', label: 'Claude Code', ok: true, message: 'attached' })
+      expect(execFileSync.mock.calls.some(c => c[0] === 'claude' && c[1]?.[1] === 'add')).toBe(true)
+    })
   })
 
   describe('force re-attach', () => {

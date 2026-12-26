@@ -51,6 +51,39 @@ describe.skipIf(process.platform === 'win32')('win installer', () => {
     expect(argv[argv.length - 1]).toBe('mcp')
   })
 
+  it('reports already attached for a repeated single-host attach without adding again', async () => {
+    wireEnv({
+      installed: new Set(['claude']),
+      listOutput: { claude: 'reevesagents-win: reevesagents-win mcp - Connected' },
+    })
+    const { attach } = await loadInstaller()
+
+    expect(attach('cc')).toEqual({ key: 'cc', label: 'Claude Code', ok: true, message: 'already attached' })
+    expect(execFileSync.mock.calls.some(c => c[0] === 'claude' && c[1]?.[1] === 'add')).toBe(false)
+  })
+
+  it('still adds when only the unix reevesagents server is registered', async () => {
+    wireEnv({
+      installed: new Set(['claude']),
+      listOutput: { claude: 'reevesagents: reevesagents mcp - Connected' },
+    })
+    const { attach } = await loadInstaller()
+
+    expect(attach('cc')).toEqual({ key: 'cc', label: 'Claude Code', ok: true, message: 'attached' })
+    expect(execFileSync.mock.calls.some(c => c[0] === 'claude' && c[1]?.[1] === 'add')).toBe(true)
+  })
+
+  it('still runs add for a forced single-host attach when already attached', async () => {
+    wireEnv({
+      installed: new Set(['claude']),
+      listOutput: { claude: 'reevesagents-win: reevesagents-win mcp - Connected' },
+    })
+    const { attach } = await loadInstaller()
+
+    expect(attach('cc', true).ok).toBe(true)
+    expect(execFileSync.mock.calls.some(c => c[0] === 'claude' && c[1]?.[1] === 'add')).toBe(true)
+  })
+
   it('uses the -- separator and no scope for codex and kimi', async () => {
     const { attach } = await loadInstaller()
     for (const bin of ['codex', 'kimi'] as const) {

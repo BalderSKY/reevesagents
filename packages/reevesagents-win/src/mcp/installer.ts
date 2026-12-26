@@ -255,6 +255,8 @@ export function attach(key: string, force = false): AttachResult {
     if (host.provider === 'grok') {
       const attached = grokAttached(host)
       if (attached && !force) return { key, label, ok: true, message: 'already attached' }
+    } else if (!force && isAttached(host)) {
+      return { key, label, ok: true, message: 'already attached' }
     }
     runHostCommand(host, host.add(resolveLaunchCmd()))
     return { key, label, ok: true, message: 'attached' }
