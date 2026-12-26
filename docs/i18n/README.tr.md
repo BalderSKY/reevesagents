@@ -1,6 +1,6 @@
 <p align="center"><a href="https://reevesagents.com/tr/"><img src="https://raw.githubusercontent.com/EschatiaLabs/reevesagents/master/docs/assets/reevesagents-banner.gif" width="800" alt="ReevesAgents: yapay zekâ kodlama asistanlarını birlikte çalıştırın"></a></p>
 
-<h1 align="center">Bir yapay zekâyı başka bir yapay zekâ üzerinden çalıştırmak için #1 ücretsiz ve açık kaynak proje</h1>
+<h1 align="center">Bir yapay zekâdan diğerini çalıştıran #1 ücretsiz ve açık kaynak proje</h1>
 
 <p align="center">
   Claude Code, Codex, Kimi, OpenCode, Hermes ve 22 kodlama agent'ı daha MCP ile birbirini çalıştırabilir.<br>
